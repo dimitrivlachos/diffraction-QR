@@ -54,6 +54,15 @@ absorb, and a logo that would clear more, or reach a finder, a timing
 row or an off-centre alignment pattern, is refused. A centre alignment
 pattern is drawn over the logo instead.
 
+The logo is a square SVG, or a raster image that is wrapped into one. A
+raster is seldom square, and whatever of it fell outside the disc would
+cover spots the code needs, so it is scaled until its farthest visible
+pixel from its own centre just reaches the disc: a logo with transparent
+corners fills the disc's width, and an opaque rectangle shrinks until its
+corners touch the disc's edge. A dark logo costs no more than a light
+one; it turns the light modules beneath it into the errors, where a light
+one turns the dark, and the budget already counts every module cleared.
+
 The faint speckle drawn in light modules must stay well clear of the
 decoder's binarisation threshold, so it is kept both tiny and pale. No
 decode check is performed here; ``margin.py`` measures how much blur a
@@ -172,8 +181,15 @@ LOGO_CLEARANCE = 0.5
 # cut by the disc's edge.
 MAX_SPOT_RADIUS = 0.5
 
-# Namespace of SVG elements, declared on any logo nested into the code.
+# Namespace of SVG elements, declared on any logo nested into the code,
+# and the one a raster logo's image carries its data under.
 SVG_NAMESPACE = "http://www.w3.org/2000/svg"
+XLINK_NAMESPACE = "http://www.w3.org/1999/xlink"
+
+# Alpha, out of 255, below which a pixel of a raster logo is too faint to
+# count as part of it; the soft edge of a glow fades well past where it
+# shows.
+VISIBLE_ALPHA = 8
 
 # URL encoded when none is given on the command line.
 DEFAULT_URL = "https://dials.github.io"
@@ -552,15 +568,73 @@ def _check_logo_fits(grid: CodeGrid, style: DiffractionStyle) -> None:
     )
 
 
+def _raster_logo(path: str) -> ET.Element:
+    """Return a square SVG holding the raster image at ``path``.
+
+    The square's side is twice the distance from the image's centre to
+    the far corner of its farthest visible pixel, with the image centred
+    in it, so the image's visible part just fits the square's inscribed
+    circle. The image is embedded as a PNG and stays a bitmap.
+    """
+    # Only a raster logo needs these; a vector one leaves the generator
+    # with no dependency beyond the encoder.
+    try:
+        import base64
+        import io
+
+        import numpy as np
+        from PIL import Image
+    except ImportError as error:
+        raise RuntimeError(
+            "a raster logo needs pillow and numpy; install them or pass an SVG"
+        ) from error
+
+    with Image.open(path) as source:
+        image = source.convert("RGBA")
+    width, height = image.size
+
+    # Reach of the farthest visible pixel, measured to its outer corner.
+    rows, columns = np.nonzero(np.asarray(image)[..., 3] >= VISIBLE_ALPHA)
+    if rows.size == 0:
+        raise ValueError(f"{path} has no visible pixels")
+    across = np.maximum(abs(columns - width / 2), abs(columns + 1 - width / 2))
+    down = np.maximum(abs(rows - height / 2), abs(rows + 1 - height / 2))
+    side = 2 * float(np.hypot(across, down).max())
+
+    encoded = io.BytesIO()
+    image.save(encoded, format="PNG")
+    root = ET.Element(
+        f"{{{SVG_NAMESPACE}}}svg", {"viewBox": f"0 0 {side:.3f} {side:.3f}"}
+    )
+    ET.SubElement(
+        root,
+        f"{{{SVG_NAMESPACE}}}image",
+        {
+            "x": f"{(side - width) / 2:.3f}",
+            "y": f"{(side - height) / 2:.3f}",
+            "width": str(width),
+            "height": str(height),
+            f"{{{XLINK_NAMESPACE}}}href": "data:image/png;base64,"
+            + base64.b64encode(encoded.getvalue()).decode(),
+        },
+    )
+    return root
+
+
 def _logo_svg(path: str, x: float, y: float, side: float) -> str:
-    """Return the SVG at ``path`` nested as a ``side``-wide square at (x, y).
+    """Return the logo at ``path`` nested as a ``side``-wide square at (x, y).
 
     The file's children are copied into a nested <svg> carrying its
-    viewBox, so the logo stays vector and keeps its own coordinates; the
-    namespaces it uses are declared on the nested element.
+    viewBox, so a vector logo stays vector and keeps its own coordinates;
+    the namespaces it uses are declared on the nested element. Anything
+    but an SVG is read as a raster image and wrapped first.
     """
     ET.register_namespace("", SVG_NAMESPACE)
-    root = ET.parse(path).getroot()
+    ET.register_namespace("xlink", XLINK_NAMESPACE)
+    if Path(path).suffix.lower() == ".svg":
+        root = ET.parse(path).getroot()
+    else:
+        root = _raster_logo(path)
     view_box = root.get("viewBox")
     if view_box is None:
         view_box = f"0 0 {root.get('width')} {root.get('height')}"
@@ -870,8 +944,9 @@ def main(argv: list[str] | None = None) -> None:
         nargs="?",
         const=str(DEFAULT_LOGO),
         default=defaults.logo,
-        metavar="SVG",
-        help="a square SVG logo in the centre; the Diamond logo when no path given",
+        metavar="FILE",
+        help="a logo in the centre, a square SVG or a raster image; the "
+        "Diamond logo when no path given",
     )
     features.add_argument(
         "--logo-size",

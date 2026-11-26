@@ -8,6 +8,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from diffraction import (
     DEFAULT_LOGO,
@@ -19,6 +20,7 @@ from diffraction import (
     _encode,
     _logo_clear_radius,
     _logo_fit,
+    _raster_logo,
     build,
     main,
 )
@@ -155,6 +157,53 @@ def test_logo_reaching_an_alignment_pattern_is_refused() -> None:
     assert _logo_fit(grid, fraction)[0] <= LOGO_MAX_CLEARED, "share hit first"
     with pytest.raises(ValueError, match="reaches a finder, timing or alignment"):
         build(url, style=dataclasses.replace(LOGO, logo_fraction=fraction))
+
+
+# An opaque raster is a rectangle to the disc: its corners must touch
+# the inscribed circle, so the square's side is the image's diagonal,
+# hypot(200, 100) = 223.607.
+def test_opaque_raster_logo_fits_by_its_corners(tmp_path: Path) -> None:
+    path = tmp_path / "logo.png"
+    Image.new("RGB", (200, 100), "navy").save(path)
+    side = float(_raster_logo(str(path)).get("viewBox").split()[2])
+    assert side == pytest.approx(223.607, abs=1e-3), "square is not the diagonal"
+
+
+# Transparent pixels are no part of the logo: a 40 px opaque square in a
+# 100 by 60 transparent image fits by that square's own diagonal,
+# hypot(40, 40) = 56.569, so the visible part fills the disc.
+def test_transparent_raster_logo_fits_by_its_visible_pixels(tmp_path: Path) -> None:
+    path = tmp_path / "logo.png"
+    image = Image.new("RGBA", (100, 60), (0, 0, 0, 0))
+    image.paste((32, 39, 63, 255), (30, 10, 70, 50))
+    image.save(path)
+    side = float(_raster_logo(str(path)).get("viewBox").split()[2])
+    assert side == pytest.approx(56.569, abs=1e-3), "transparent margin was counted"
+
+
+# A raster logo is nested like a vector one, as an <svg> holding the
+# embedded image, and a dark one still leaves the camera headroom the
+# floor demands: it makes errors of the light modules beneath it, where a
+# light logo makes them of the dark.
+def test_dark_raster_logo_is_nested_and_keeps_the_margin(tmp_path: Path) -> None:
+    path = tmp_path / "logo.png"
+    Image.new("RGB", (200, 100), "navy").save(path)
+    svg = build(URLS[1], style=DiffractionStyle(logo=str(path))).svg
+    root = ET.fromstring(svg)
+    nested = [e for e in root.iter(f"{SVG}svg") if e is not root]
+    assert len(nested) == 1, f"expected one nested logo, found {len(nested)}"
+    assert nested[0].find(f"{SVG}image") is not None, "raster logo holds no <image>"
+    margin = blur_margin(svg, URLS[1])
+    assert margin >= MARGIN_FLOOR, f"dark raster logo: margin {margin:.3f}"
+
+
+# An image with nothing visible has no size to fit, and is refused by
+# name instead of being drawn as an empty disc.
+def test_invisible_raster_logo_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "logo.png"
+    Image.new("RGBA", (20, 20), (0, 0, 0, 0)).save(path)
+    with pytest.raises(ValueError, match="no visible pixels"):
+        _raster_logo(str(path))
 
 
 # --logo with no path uses the shipped asset, and --logo-size reaches the

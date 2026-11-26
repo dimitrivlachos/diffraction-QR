@@ -5,7 +5,8 @@ dependencies:
   - python=3.12
   - qrcode
   - ruff
-  # Decode harness: rasterise the SVG, blur it, decode it.
+  # Decode harness: rasterise the SVG, blur it, decode it. A raster logo
+  # also needs numpy and pillow.
   - cairosvg
   - numpy
   - pillow
